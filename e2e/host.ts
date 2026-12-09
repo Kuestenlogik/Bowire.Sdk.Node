@@ -22,18 +22,12 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { startHttpSidecar, type HttpSidecar } from "./sidecar.js";
-import {
-  getJson,
-  readSse,
-  sendJson,
-  startWorkbench,
-  type SseEvent,
-  type Workbench,
-} from "./workbench.js";
+import { getJson, readJsonLines, sendJson, startWorkbench, type Workbench } from "./workbench.js";
 import { writeZip } from "./zip.js";
 
 const PROTOCOL = "echo";
 const SERVICE = "EchoService";
+const SERVER_URL = `${PROTOCOL}@http://localhost:1`;
 
 interface ProtocolEntry {
   id: string;
@@ -45,8 +39,26 @@ interface InvokeReply {
   response: string;
 }
 
+// One frame of a stream or channel (bowire.invoke.v1.StreamFrame); proto
+// JSON leaves out fields at their default, index 0 among them, and writes
+// int64 as a string.
+interface StreamFrame {
+  index?: number | string;
+  data?: string;
+}
+
+// The google.rpc.Status a failed call ends with.
+interface RpcStatus {
+  code: number;
+  message?: string;
+}
+
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`assertion failed: ${message}`);
+}
+
+function isStatus(line: unknown): line is RpcStatus {
+  return typeof line === "object" && line !== null && typeof (line as RpcStatus).code === "number";
 }
 
 class Session {
@@ -56,47 +68,49 @@ class Session {
     private readonly workbench: Workbench,
     storageRoot: string,
   ) {
-    this.query = new URLSearchParams({
-      workspaceId: "e2e",
-      storageRoot,
-      serverUrl: `${PROTOCOL}@http://localhost:1`,
-    }).toString();
+    this.query = new URLSearchParams({ workspaceId: "e2e", storageRoot }).toString();
   }
 
   url(path: string): string {
     return `${this.workbench.url}${path}?${this.query}`;
   }
 
+  call(method: string, messages: string[] = []) {
+    return { serverUrl: SERVER_URL, protocol: PROTOCOL, service: SERVICE, method, messages };
+  }
+
   async echo(message: string): Promise<string> {
-    const reply = await sendJson<InvokeReply>("POST", this.url("/api/invoke"), {
-      protocol: PROTOCOL,
-      service: SERVICE,
-      method: "Echo",
-      messages: [message],
-    });
+    const reply = await sendJson<InvokeReply>(
+      "POST",
+      this.url("/api/v1/invoke"),
+      this.call("Echo", [message]),
+    );
     assert(reply.status === "OK", `Echo status OK, got ${reply.status}`);
     return (JSON.parse(reply.response) as { echoed: string }).echoed;
   }
 
-  // A server stream through the workbench's stream endpoint, which runs the
+  // A server stream through bowire.invoke.v1's InvokeStream, which runs the
   // host's invokeStream. Over http its frames reach the host as
   // $/stream/data on the sidecar's SSE stream, and $/stream/end is what ends
-  // this request.
-  async watch(): Promise<{ frames: unknown[]; done: number }> {
-    const params = new URLSearchParams({
-      protocol: PROTOCOL,
-      service: SERVICE,
-      method: "Watch",
-      messages: JSON.stringify(["{}"]),
+  // this response: line-delimited JSON, the trace id first, then one frame
+  // per line, and a clean end is the body simply ending.
+  async watch(): Promise<{ traceId: unknown; frames: unknown[]; indexes: number[]; failure?: RpcStatus }> {
+    const res = await fetch(this.url("/api/v1/invoke:stream"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(this.call("Watch", ["{}"])),
     });
-    const res = await fetch(`${this.url("/api/invoke/stream")}&${params}`);
-    const events: SseEvent[] = [];
-    await readSse(res, (e) => events.push(e));
+    const lines: unknown[] = [];
+    await readJsonLines(res, (line) => lines.push(line));
+    const [head, ...rest] = lines;
+    const frames = rest
+      .filter((l): l is { frame: StreamFrame } => typeof l === "object" && l !== null && "frame" in l)
+      .map((l) => l.frame);
     return {
-      frames: events
-        .filter((e) => e.event === "message")
-        .map((e) => JSON.parse((JSON.parse(e.data) as { data: string }).data) as unknown),
-      done: events.filter((e) => e.event === "done").length,
+      traceId: (head as { traceId?: unknown } | undefined)?.traceId,
+      frames: frames.map((f) => JSON.parse(f.data ?? "") as unknown),
+      indexes: frames.map((f) => Number(f.index ?? 0)),
+      failure: rest.find(isStatus),
     };
   }
 
@@ -104,57 +118,106 @@ class Session {
     return sendJson("PUT", this.url(`/api/plugins/settings/${PROTOCOL}/${key}`), { value });
   }
 
-  async openChat(): Promise<Chat> {
-    const opened = await sendJson<{ channelId: string }>("POST", this.url("/api/channel/open"), {
-      protocol: PROTOCOL,
-      service: SERVICE,
-      method: "Chat",
-    });
-    return new Chat(this, opened.channelId);
+  openChat(): Promise<Chat> {
+    const ws = new WebSocket(this.url("/api/v1/channel").replace(/^http/, "ws"));
+    return Chat.open(ws, this.call("Chat"));
   }
 }
 
-// One channel as the workbench drives it: frames in over POST .../send,
-// frames out over the SSE stream at .../responses, which ends with a `done`
-// event once the sidecar says $/channel/closed.
+// One duplex channel as the workbench drives it: bowire.invoke.v1's Channel
+// over its WebSocket form. Client messages are `open`, `send` and `close`;
+// the server answers `opened`, a `sent` ack per send, a `frame` per message
+// from the plugin, and `done` once the plugin channel ended — then closes the
+// socket with 1000. A failure is a google.rpc.Status text frame and a close
+// code of 4000 + its gRPC code.
 class Chat {
-  readonly events: SseEvent[] = [];
-  private ended: Promise<void> | undefined;
+  readonly frames: StreamFrame[] = [];
+  readonly failures: RpcStatus[] = [];
+  done = 0;
+  private readonly acks: { resolve: (sequence: number) => void; reject: (e: Error) => void }[] = [];
+  private readonly closed: Promise<{ code: number; reason: string }>;
 
-  constructor(
-    private readonly session: Session,
-    readonly id: string,
-  ) {}
-
-  // Subscribe to what the plugin sends. The host subscribed to the
-  // channel's id before it opened it, so nothing sent before this is lost.
-  async listen(): Promise<void> {
-    const res = await fetch(this.session.url(`/api/channel/${this.id}/responses`));
-    this.ended = readSse(res, (e) => this.events.push(e));
-  }
-
-  send(message: string): Promise<Response> {
-    return fetch(this.session.url(`/api/channel/${this.id}/send`), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+  private constructor(private readonly ws: WebSocket) {
+    this.closed = new Promise((resolve) => {
+      ws.addEventListener("close", (e) => {
+        for (const ack of this.acks.splice(0)) {
+          ack.reject(new Error(`the channel closed (${e.code}) before the send was acknowledged`));
+        }
+        resolve({ code: e.code, reason: e.reason });
+      });
     });
   }
 
-  close(): Promise<unknown> {
-    return sendJson("POST", this.session.url(`/api/channel/${this.id}/close`), {});
+  // Resolves on `opened`; rejects when the socket fails or closes first.
+  static open(ws: WebSocket, call: Record<string, unknown>): Promise<Chat> {
+    const chat = new Chat(ws);
+    return new Promise((resolve, reject) => {
+      const early = (e: Event | CloseEvent) =>
+        reject(
+          new Error(
+            `the channel did not open: ${"code" in e ? `closed ${e.code}` : e.type} ${JSON.stringify(chat.failures)}`,
+          ),
+        );
+      ws.addEventListener("error", early, { once: true });
+      ws.addEventListener("close", early, { once: true });
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ open: { call, methodType: "Duplex" } }));
+      });
+      ws.addEventListener("message", (e: MessageEvent) => {
+        const message = JSON.parse(String(e.data)) as Record<string, unknown>;
+        if ("opened" in message) {
+          ws.removeEventListener("error", early);
+          ws.removeEventListener("close", early);
+          resolve(chat);
+        } else {
+          chat.receive(message);
+        }
+      });
+    });
   }
 
-  // Resolves when the host ends the response stream — the signal that the
-  // channel is closed on both sides.
-  async done(): Promise<{ echoed: string[]; done: number }> {
-    assert(this.ended, "listen() first");
-    await this.ended;
+  private receive(message: Record<string, unknown>): void {
+    if ("frame" in message) this.frames.push(message.frame as StreamFrame);
+    else if ("sent" in message) {
+      const sequence = Number((message.sent as { sequence?: number | string }).sequence ?? 0);
+      this.acks.shift()?.resolve(sequence);
+    } else if ("done" in message) this.done++;
+    else if (isStatus(message)) this.failures.push(message);
+  }
+
+  // Resolves with the `sent` sequence (1-based) the host acknowledged it
+  // with: the sidecar accepted the frame.
+  send(message: string): Promise<number> {
+    return new Promise((resolve, reject) => {
+      this.acks.push({ resolve, reject });
+      this.ws.send(JSON.stringify({ send: message }));
+    });
+  }
+
+  // Sends without waiting for the ack: for a message the plugin answers by
+  // closing, the host may end the call before it acknowledges it.
+  post(message: string): void {
+    this.ws.send(JSON.stringify({ send: message }));
+  }
+
+  // Half-closes: no more sends; the plugin's responses run out, then `done`.
+  close(): void {
+    this.ws.send(JSON.stringify({ close: true }));
+  }
+
+  get isClosed(): boolean {
+    return this.ws.readyState === WebSocket.CLOSED;
+  }
+
+  // Resolves when the host closes the socket — the signal that the channel
+  // is closed on both sides.
+  async ended(): Promise<{ echoed: string[]; indexes: number[]; done: number; code: number }> {
+    const { code } = await this.closed;
     return {
-      echoed: this.events
-        .filter((e) => e.event === "message")
-        .map((e) => (JSON.parse((JSON.parse(e.data) as { data: string }).data) as { echoed: string }).echoed),
-      done: this.events.filter((e) => e.event === "done").length,
+      echoed: this.frames.map((f) => (JSON.parse(f.data ?? "") as { echoed: string }).echoed),
+      indexes: this.frames.map((f) => Number(f.index ?? 0)),
+      done: this.done,
+      code,
     };
   }
 }
@@ -187,8 +250,10 @@ async function checkStream(s: Session): Promise<void> {
   const ticks = (r: { frames: unknown[] }) =>
     r.frames.map((f) => (f as { tick: number }).tick).join(",");
   const byDefault = await s.watch();
+  assert(typeof byDefault.traceId === "string", "the stream starts with its trace id");
   assert(ticks(byDefault) === "0,1,2", `three ticks by default: ${ticks(byDefault)}`);
-  assert(byDefault.done === 1, "the stream ended once");
+  assert(byDefault.indexes.join(",") === "0,1,2", `frames numbered in order: ${byDefault.indexes.join(",")}`);
+  assert(!byDefault.failure, `the stream ended cleanly: ${JSON.stringify(byDefault.failure)}`);
 
   await s.setSetting("ticks", "2");
   try {
@@ -231,31 +296,33 @@ async function checkChannels(s: Session): Promise<void> {
   await s.setSetting("transform", "upper");
   try {
     const byHost = await s.openChat();
-    await byHost.listen();
-    for (const text of ["hello", "again"]) {
-      const sent = await byHost.send(text);
-      assert(sent.ok, `send accepted (${sent.status})`);
-      assert(((await sent.json()) as { sent: boolean }).sent, "the sidecar accepted the frame");
-    }
-    await byHost.close();
-    const hostSide = await byHost.done();
+    const sequences: number[] = [];
+    for (const text of ["hello", "again"]) sequences.push(await byHost.send(text));
+    assert(sequences.join(",") === "1,2", `each send acknowledged in turn: ${sequences.join(",")}`);
+    byHost.close();
+    const hostSide = await byHost.ended();
     assert(
       hostSide.echoed.join(",") === "HELLO,AGAIN",
       `frames came back in order, transformed: ${hostSide.echoed.join(",")}`,
     );
-    assert(hostSide.done === 1, "closed from the host: the stream ended once");
+    assert(hostSide.indexes.join(",") === "0,1", `frames numbered in order: ${hostSide.indexes.join(",")}`);
+    assert(hostSide.done === 1, "closed from the host: done once");
+    assert(hostSide.code === 1000, `closed from the host: a clean close (${hostSide.code})`);
+    assert(byHost.failures.length === 0, `no failure: ${JSON.stringify(byHost.failures)}`);
     console.log("channels: open, send both ways, close from the host");
 
     const byPlugin = await s.openChat();
-    await byPlugin.listen();
-    await byPlugin.send("ping");
-    await byPlugin.send(JSON.stringify({ close: true }));
-    const pluginSide = await byPlugin.done();
+    assert((await byPlugin.send("ping")) === 1, "ping acknowledged");
+    byPlugin.post(JSON.stringify({ close: true }));
+    const pluginSide = await byPlugin.ended();
     assert(pluginSide.echoed.join(",") === "PING", "the frame before the close came back");
-    assert(pluginSide.done === 1, "closed from the plugin: the stream ended once");
-    const late = await byPlugin.send("anyone?");
-    assert(!late.ok, `a send after the plugin closed is refused (${late.status})`);
-    console.log("channels: closed from the plugin, a later send refused");
+    assert(pluginSide.done === 1, "closed from the plugin: done once");
+    assert(pluginSide.code === 1000, `closed from the plugin: a clean close (${pluginSide.code})`);
+    // The channel lives exactly as long as the socket: once the plugin
+    // closed it, the host ended the call and there is nothing left to send on.
+    assert(byPlugin.failures.length === 0, `no failure: ${JSON.stringify(byPlugin.failures)}`);
+    assert(byPlugin.isClosed, "after the plugin closed, the call is over");
+    console.log("channels: closed from the plugin, the call ended with it");
   } finally {
     await s.setSetting("transform", null);
   }
@@ -299,7 +366,7 @@ async function installHttpSidecar(
     pluginDir,
     "discover",
     "--url",
-    `${PROTOCOL}@http://localhost:1`,
+    SERVER_URL,
   ]);
   assert(discovered.includes(SERVICE), "the CLI discovers the service over http");
   return sidecar;

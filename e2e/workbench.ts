@@ -2,9 +2,9 @@
 //
 // `bowire discover` proves a plugin installs and answers, but the CLI has no
 // workspace, so it never sends plugin settings, and it has no command that
-// drives a duplex channel. The workbench does both, behind the same REST
-// endpoints its UI calls — so this is the host an operator uses, not a
-// stand-in for it.
+// drives a duplex channel. The workbench does both, behind the same
+// bowire.invoke.v1 routes its UI calls — so this is the host an operator
+// uses, not a stand-in for it.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync, watch } from "node:fs";
@@ -100,33 +100,28 @@ async function readJson<T>(res: Response, method: string, url: string): Promise<
   return JSON.parse(text) as T;
 }
 
-export interface SseEvent {
-  event: string;
-  data: string;
-}
-
-// Read a Server-Sent-Events response until the server ends it, handing each
-// event to `onEvent` as it arrives.
-export async function readSse(
+// Read a line-delimited JSON response (the transcoded form of a server
+// stream) until the server ends it, handing each parsed line to `onLine` as
+// it arrives.
+export async function readJsonLines(
   res: Response,
-  onEvent: (e: SseEvent) => void,
+  onLine: (line: unknown) => void,
 ): Promise<void> {
-  if (!res.ok || !res.body) throw new Error(`SSE ${res.url} -> ${res.status}`);
+  if (!res.ok || !res.body) {
+    throw new Error(`stream ${res.url} -> ${res.status}: ${await res.text()}`);
+  }
   const decoder = new TextDecoder();
   let buf = "";
+  const flush = (line: string) => {
+    if (line.trim().length > 0) onLine(JSON.parse(line) as unknown);
+  };
   for await (const chunk of res.body) {
-    buf += decoder.decode(chunk as Uint8Array, { stream: true }).replace(/\r\n/g, "\n");
+    buf += decoder.decode(chunk as Uint8Array, { stream: true });
     let end: number;
-    while ((end = buf.indexOf("\n\n")) >= 0) {
-      const block = buf.slice(0, end);
-      buf = buf.slice(end + 2);
-      let event = "message";
-      const data: string[] = [];
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
-      }
-      if (data.length > 0) onEvent({ event, data: data.join("\n") });
+    while ((end = buf.indexOf("\n")) >= 0) {
+      flush(buf.slice(0, end));
+      buf = buf.slice(end + 1);
     }
   }
+  flush(buf + decoder.decode());
 }
