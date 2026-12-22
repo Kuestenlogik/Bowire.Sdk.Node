@@ -260,6 +260,11 @@ it when the process is told to stop. The echo example runs this way with
 `BOWIRE_HTTP_PORT=0` (the OS picks the port, and the line it prints says
 which), and the CI e2e job drives it over both transports.
 
+CI runs these checks on every push and pull request, after every Bowire
+release (Bowire's release workflow sends `bowire-released` to repos tagged
+`bowire-cascade`) and every Monday, so a host change that breaks the
+sidecar contract shows up without a change here.
+
 #### Sessions
 
 One http sidecar serves several hosts, and each names itself with a
